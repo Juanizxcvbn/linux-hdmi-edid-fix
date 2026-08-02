@@ -1,72 +1,60 @@
-🖥️ HDMI/EDID Fix — Linux Mint
+Problema con el HDMI Y un monitor en linux
 
-Diagnóstico y solución de un problema de detección de HDMI en Linux Mint (Cinnamon), donde el puerto reportaba disconnected a pesar de tener el cable conectado, debido a una lectura de EDID corrupta.
+Al conectar un monitor externo por HDMI a una netbook (i5-1035G1, Linux Mint 22.3 Cinnamon), aparecían dos síntomas encadenados:
 
-📋 Contexto
+HDMI-1 figuraba como disconnected en xrandr pese a estar físicamente conectado, con error EDID block 0 is all zeroes en dmesg (EDID roto/no legible).
+Incluso forzando el modo con xrandr, las apps en pantalla completa (Brave, etc.) se renderizaban en la pantalla del netbook en vez del monitor externo.
+Paso a paso
 
-Al conectar un monitor externo vía HDMI, el sistema no reconocía la señal. xrandr mostraba el output HDMI-1 como disconnected, aunque el monitor recibía alimentación eléctrica y encendía.
+1. Diagnóstico inicial (EDID roto)
 
-🔍 Diagnóstico
-Corrí xrandr y confirmé que HDMI-1 figuraba como disconnected.
-Reconecté el cable con dmesg -w corriendo en paralelo para ver los logs del kernel en tiempo real.
-En los logs apareció repetidamente:
+bash
+dmesg -w
 
-EDID block 0 is all zeroes
+→ detectó EDID block 0 is all zeroes. Se descartó el cable probando con dos distintos.
 
-Esto confirmó que el puerto sí detecta la conexión física (hotplug), pero falla al leer los datos EDID del monitor (la información que el monitor le pasa al sistema sobre sus resoluciones, refresh rates, etc.).
+2. Forzar modo de video con xrandr (bypass de EDID)
 
-❌ Descarte de causas
-Probé 2 cables HDMI distintos → mismo resultado → se descartó el cable como causa.
-Confirmé que el monitor recibía señal eléctrica (se prendía) pero no mostraba imagen.
-✅ Solución
-
-Como el EDID venía corrupto, la lectura automática de resolución no funcionaba. La solución fue bypasear esa lectura creando el modo de video manualmente:
-
+bash
 xrandr --newmode "1920x1080_60.00" 173.00 1920 2048 2248 2576 1080 1083 1088 1120 -hsync +vsync
 xrandr --addmode HDMI-1 "1920x1080_60.00"
-xrandr --output HDMI-1 --mode "1920x1080_60.00"
+xrandr --output HDMI-1 --mode "1920x1080_60.00" --right-of eDP-1 --primary
 
-Con esto, el monitor mostró imagen correctamente.
+--right-of eDP-1 extiende el escritorio en vez de superponer pantallas; --primary marca el monitor externo como principal.
 
-💡 Nota: el modo 1920x1080_60.00 queda persistente durante la sesión de X (no se borra solo), pero puede resetearse al reiniciar sesión — por eso conviene tener los 3 comandos completos a mano o automatizados (ver siguiente sección).
+3. Automatización con autostart
+Script guardado en ~/.config/autostart-scripts/fix-hdmi.sh + .desktop en ~/.config/autostart/ para que Cinnamon lo corra al iniciar sesión.
 
-⚙️ Automatización (autostart)
+4. Segundo bug: fullscreen se iba a la pantalla equivocada
+Diagnóstico con debugfs de i915:
 
-Para no tener que correr los comandos manualmente cada vez que se reinicia el sistema, se armó un script que se ejecuta automáticamente al iniciar sesión en Cinnamon.
+bash
+sudo cat /sys/kernel/debug/dri/1/i915_display_info | grep -A 5 "HDMI"
 
-1. Crear carpeta para el script
+→ reveló que a nivel de kernel el conector HDMI-A-1 seguía en estado disconnected, aunque xrandr mostraba todo bien. Cinnamon/Muffin usa ese estado real del kernel (no solo lo que xrandr reporta) para decidir dónde poner el fullscreen.
 
-mkdir -p ~/.config/autostart-scripts
+5. Fix a nivel de kernel
 
-2. Crear el script
+bash
+sudo bash -c 'echo on > /sys/kernel/debug/dri/1/HDMI-A-1/force'
 
-nano ~/.config/autostart-scripts/fix-hdmi.sh
+Seguido de reinicio de Cinnamon (Ctrl+Alt+Esc).
 
-Contenido → ver fix-hdmi.sh
+6. Persistencia con systemd
+Servicio /etc/systemd/system/force-hdmi.service con Before=display-manager.service para forzar el conector antes de que arranque el entorno gráfico:
 
-3. Dar permisos de ejecución
+ini
+[Unit]
+Description=Forzar conector HDMI-A-1 como conectado
+Before=display-manager.service
+DefaultDependencies=no
 
-chmod +x ~/.config/autostart-scripts/fix-hdmi.sh
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'echo on > /sys/kernel/debug/dri/1/HDMI-A-1/force'
+RemainAfterExit=yes
 
-4. Crear carpeta de autostart de Cinnamon
+[Install]
+WantedBy=sysinit.target
 
-mkdir -p ~/.config/autostart
-
-5. Crear el archivo .desktop
-
-nano ~/.config/autostart/fix-hdmi.desktop
-
-Contenido → ver fix-hdmi.desktop
-
-🔄 Aplicando el mismo fix a una TV
-
-Mismo síntoma (disconnected + EDID block 0 is all zeroes) al conectar una TV por HDMI. Se aplicó la misma solución manual, adaptando el nombre del output/modo según corresponda (xrandr para verificar el nombre exacto del puerto antes de correr los comandos).
-
-🧠 Qué aprendí
-A diferenciar un problema de cable/hardware de uno de negociación de EDID usando dmesg -w en tiempo real durante la reconexión.
-Que xrandr permite bypasear por completo la detección automática de resolución creando modos de video a mano.
-A automatizar un fix a nivel de sesión gráfica con autostart-scripts + .desktop en Cinnamon, sin tocar configuración a nivel de sistema.
-🛠️ Herramientas usadas
-xrandr
-dmesg
-Cinnamon autostart (~/.config/autostart)
+Este segundo hallazgo (el fix a nivel kernel vía debugfs) le suma bastante valor técnico al repo — no es algo que se resuelve con la solución típica de "forzar con xrandr" que encontrás en cualquier foro.
